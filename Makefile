@@ -61,14 +61,13 @@ CFLAGS  += $(CSTD) $(WARNINGS) $(OPTFLAGS) $(SANFLAGS)
 LDFLAGS += $(SANFLAGS)
 LDLIBS  ?=
 
-# Широкая ncurses + panel: macOS — системные -lncurses/-lpanel,
-# Linux — -lncursesw/-lpanelw.
+# Широкая ncurses нужна для кириллицы/Брайля; на macOS достаточно -lncurses.
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-  LDLIBS += -lncurses -lpanel
+  LDLIBS += -lncurses
   LINT_SYSROOT := -isysroot $(shell xcrun --show-sdk-path 2>/dev/null)
 else
-  LDLIBS += -lncursesw -lpanelw
+  LDLIBS += -lncursesw
 endif
 
 # Кадры фона: resources/frames.json → include/workwatcher/frames.h

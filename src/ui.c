@@ -14,14 +14,11 @@
 #if defined(__has_include)
 #if __has_include(<ncursesw/ncurses.h>)
 #include <ncursesw/ncurses.h>
-#include <ncursesw/panel.h>
 #else
 #include <ncurses.h>
-#include <panel.h>
 #endif
 #else
 #include <ncurses.h>
-#include <panel.h>
 #endif
 
 #include "workwatcher/config.h"
@@ -34,12 +31,11 @@
 #define HINT_LINE  "Клавиша/мышь — сменить режим"
 #define EXIT_LABEL "[ Выход ]"
 
-/* Геометрия окна, включая рамку.
- * 0 заголовок, 1 разделитель, 2–5 контент, 6 разделитель, 7 статус. */
-#define WIN_W 52
-#define WIN_H 8
-#define UI_WIN_W (WIN_W + 1)
-#define UI_WIN_H (WIN_H + 1)
+/* Строки полноэкранного окна:
+ * 0 заголовок, 1 разделитель, 2..H-3 арт (таймеры поверх арта),
+ * H-2 разделитель, H-1 статус. */
+#define CHROME_TOP_ROWS 2
+#define CHROME_BOT_ROWS 2
 
 #define PAIR_BG           1
 #define PAIR_WINDOW       2
@@ -47,9 +43,8 @@
 #define PAIR_ACTIVE       4
 #define PAIR_IDLE         5
 #define PAIR_STATUS       6
-#define PAIR_SHADOW       7
-#define PAIR_BUTTON       8
-#define PAIR_BUTTON_HOVER 9
+#define PAIR_BUTTON       7
+#define PAIR_BUTTON_HOVER 8
 
 #define OSC_POINTER_ARROW "\033]22;default\007"
 #define OSC_POINTER_HAND  "\033]22;pointer\007"
@@ -65,18 +60,18 @@ static int g_pointer_is_hand = 0;
 static ww_rect_t g_exit_hit;
 
 static int g_bg_enabled = 1;
-static int g_bg_animate = 1;
+static int g_bg_animate = 1; /* анимация только в режиме «Работа» (и если не --no-bg) */
 static int g_seq_pos = 0;
 static int g_shown_frame = -1;
-static int g_full_bg = 1;
+static int g_full_art = 1;
 static int g_off_y = 0;
 static int g_off_x = 0;
+static int g_art_h = 0;
+static int g_art_w = 0;
 static struct timespec g_frame_deadline;
 
-static WINDOW *g_bg_win = NULL;
 static WINDOW *g_ui_win = NULL;
-static PANEL *g_bg_panel = NULL;
-static PANEL *g_ui_panel = NULL;
+static WINDOW *g_art_win = NULL; /* derwin внутри клиентской области */
 
 static unsigned char g_inbuf[WW_INPUT_BUFFER_SIZE * 2U];
 static size_t g_inlen = 0;
@@ -181,11 +176,10 @@ static void setup_colors(void)
     }
     g_colors = 1;
 
-    use_default_colors();
-
-    short bg_fg = (COLORS >= 256) ? (short)240 : (short)8;
-    if (init_pair(PAIR_BG, bg_fg, -1) == ERR) {
-        init_pair(PAIR_BG, COLOR_WHITE, -1);
+    /* Арт внутри окна: приглушённый на синем фоне DOS. */
+    short bg_fg = (COLORS >= 256) ? (short)250 : (short)COLOR_CYAN;
+    if (init_pair(PAIR_BG, bg_fg, COLOR_BLUE) == ERR) {
+        init_pair(PAIR_BG, COLOR_CYAN, COLOR_BLUE);
     }
 
     init_pair(PAIR_WINDOW, COLOR_WHITE, COLOR_BLUE);
@@ -193,7 +187,6 @@ static void setup_colors(void)
     init_pair(PAIR_ACTIVE, COLOR_YELLOW, COLOR_BLUE);
     init_pair(PAIR_IDLE, COLOR_CYAN, COLOR_BLUE);
     init_pair(PAIR_STATUS, COLOR_BLACK, COLOR_CYAN);
-    init_pair(PAIR_SHADOW, COLOR_BLACK, COLOR_BLACK);
     init_pair(PAIR_BUTTON, COLOR_BLACK, COLOR_WHITE);
     init_pair(PAIR_BUTTON_HOVER, COLOR_BLACK, COLOR_YELLOW);
 }
@@ -247,79 +240,59 @@ static void update_exit_hover(int col, int row)
 
 static void destroy_layers(void)
 {
-    if (g_ui_panel != NULL) {
-        del_panel(g_ui_panel);
-        g_ui_panel = NULL;
-    }
-    if (g_bg_panel != NULL) {
-        del_panel(g_bg_panel);
-        g_bg_panel = NULL;
+    if (g_art_win != NULL) {
+        delwin(g_art_win);
+        g_art_win = NULL;
     }
     if (g_ui_win != NULL) {
         delwin(g_ui_win);
         g_ui_win = NULL;
     }
-    if (g_bg_win != NULL) {
-        delwin(g_bg_win);
-        g_bg_win = NULL;
-    }
-}
-
-static void ui_geometry(int *top, int *left, int *h, int *w)
-{
-    if (LINES < WIN_H + 1 || COLS < WIN_W + 1) {
-        *top = 0;
-        *left = 0;
-        *h = LINES > 0 ? LINES : 1;
-        *w = COLS > 0 ? COLS : 1;
-        return;
-    }
-    *top = (LINES - WIN_H) / 2;
-    *left = (COLS - WIN_W) / 2;
-    *h = UI_WIN_H;
-    *w = UI_WIN_W;
 }
 
 static int create_layers(void)
 {
     destroy_layers();
 
-    g_bg_win = newwin(LINES, COLS, 0, 0);
-    if (g_bg_win == NULL) {
+    if (LINES <= 0 || COLS <= 0) {
         return 0;
     }
-    leaveok(g_bg_win, TRUE);
 
-    int top = 0;
-    int left = 0;
-    int h = 1;
-    int w = 1;
-    ui_geometry(&top, &left, &h, &w);
-    g_ui_win = newwin(h, w, top, left);
+    g_ui_win = newwin(LINES, COLS, 0, 0);
     if (g_ui_win == NULL) {
-        destroy_layers();
         return 0;
     }
     leaveok(g_ui_win, TRUE);
-
-    g_bg_panel = new_panel(g_bg_win);
-    g_ui_panel = new_panel(g_ui_win);
-    if (g_bg_panel == NULL || g_ui_panel == NULL) {
-        destroy_layers();
-        return 0;
+    if (g_colors) {
+        wbkgd(g_ui_win, (chtype)COLOR_PAIR(PAIR_WINDOW) | (chtype)' ');
     }
 
-    bottom_panel(g_bg_panel);
-    top_panel(g_ui_panel);
+    g_art_h = 0;
+    g_art_w = 0;
+    g_art_win = NULL;
 
-    g_off_y = (LINES - WW_BG_FRAME_HEIGHT) / 2;
-    g_off_x = (COLS - WW_BG_FRAME_WIDTH) / 2;
-    g_full_bg = 1;
+    if (LINES > CHROME_TOP_ROWS + CHROME_BOT_ROWS && COLS > 2) {
+        g_art_h = LINES - CHROME_TOP_ROWS - CHROME_BOT_ROWS;
+        g_art_w = COLS - 2;
+        g_art_win = derwin(g_ui_win, g_art_h, g_art_w, CHROME_TOP_ROWS, 1);
+        if (g_art_win == NULL) {
+            destroy_layers();
+            return 0;
+        }
+        leaveok(g_art_win, TRUE);
+        if (g_colors) {
+            wbkgd(g_art_win, (chtype)COLOR_PAIR(PAIR_BG) | (chtype)' ');
+        }
+        g_off_y = (g_art_h - WW_BG_FRAME_HEIGHT) / 2;
+        g_off_x = (g_art_w - WW_BG_FRAME_WIDTH) / 2;
+    }
+
+    g_full_art = 1;
     g_shown_frame = -1;
     return 1;
 }
 
-static void put_bg_cell(int y, int x, wchar_t ch)
+static void put_art_cell(int y, int x, wchar_t ch)
 {
     cchar_t cc;
     wchar_t wbuf[2];
@@ -331,7 +304,7 @@ static void put_bg_cell(int y, int x, wchar_t ch)
     } else {
         setcchar(&cc, wbuf, (attr_t)A_DIM, 0, NULL);
     }
-    mvwadd_wch(g_bg_win, y, x, &cc);
+    mvwadd_wch(g_art_win, y, x, &cc);
 }
 
 static int current_frame_index(void)
@@ -342,21 +315,25 @@ static int current_frame_index(void)
     return ww_bg_sequence[g_seq_pos];
 }
 
-static void draw_background(int full)
+static void draw_art(int full)
 {
+    if (g_art_win == NULL) {
+        return;
+    }
+
     const int frame = current_frame_index();
     const int prev = g_shown_frame;
 
     if (full) {
-        werase(g_bg_win);
+        werase(g_art_win);
         if (g_colors) {
-            wbkgd(g_bg_win, (chtype)COLOR_PAIR(PAIR_BG) | (chtype)' ');
+            wbkgd(g_art_win, (chtype)COLOR_PAIR(PAIR_BG) | (chtype)' ');
         }
     }
 
     for (int row = 0; row < WW_BG_FRAME_HEIGHT; ++row) {
         const int y = g_off_y + row;
-        if (y < 0 || y >= LINES) {
+        if (y < 0 || y >= g_art_h) {
             continue;
         }
         const wchar_t *cur = ww_bg_frames[frame][row];
@@ -364,21 +341,21 @@ static void draw_background(int full)
 
         for (int col = 0; col < WW_BG_FRAME_WIDTH; ++col) {
             const int x = g_off_x + col;
-            if (x < 0 || x >= COLS) {
+            if (x < 0 || x >= g_art_w) {
                 continue;
             }
             if (!full && old != NULL && cur[col] == old[col]) {
                 continue;
             }
-            put_bg_cell(y, x, cur[col]);
+            put_art_cell(y, x, cur[col]);
         }
     }
 
     g_shown_frame = frame;
-    g_full_bg = 0;
+    g_full_art = 0;
 }
 
-static void advance_background_if_due(void)
+static void advance_art_if_due(void)
 {
     if (!g_bg_animate) {
         return;
@@ -402,16 +379,6 @@ static void set_win_pair(WINDOW *win, int pair)
         wattrset(win, (int)COLOR_PAIR(pair));
     } else {
         wattrset(win, A_NORMAL);
-    }
-}
-
-static void fill_rect(WINDOW *win, int y, int x, int h, int w, int pair, chtype ch)
-{
-    set_win_pair(win, pair);
-    for (int row = 0; row < h; ++row) {
-        for (int col = 0; col < w; ++col) {
-            mvwaddch(win, y + row, x + col, ch);
-        }
     }
 }
 
@@ -477,7 +444,7 @@ static void put_clipped(WINDOW *win, int y, int x, int width, int pair, const ch
     }
 }
 
-static void draw_title(WINDOW *win, int top, int left, int w, const char *title)
+static void draw_title(WINDOW *win, int w, const char *title)
 {
     int inner = w - 2;
     size_t title_cols = utf8_cols(title);
@@ -487,11 +454,11 @@ static void draw_title(WINDOW *win, int top, int left, int w, const char *title)
     int pad = (inner - (int)title_cols) / 2;
 
     set_win_pair(win, PAIR_TITLE);
-    wmove(win, top, left + 1);
+    wmove(win, 0, 1);
     for (int i = 0; i < inner; ++i) {
         waddch(win, ' ');
     }
-    put_clipped(win, top, left + 1 + pad, inner - pad, PAIR_TITLE, title);
+    put_clipped(win, 0, 1 + pad, inner - pad, PAIR_TITLE, title);
 }
 
 static void draw_mode_line(WINDOW *win, int y, int x, const char *label, const char *value,
@@ -506,7 +473,7 @@ static void draw_mode_line(WINDOW *win, int y, int x, const char *label, const c
     mvwaddstr(win, y, x + 10, value);
 }
 
-static void draw_exit_button(WINDOW *win, int y, int x, int screen_top, int screen_left)
+static void draw_exit_button(WINDOW *win, int y, int x)
 {
     const int width = (int)utf8_cols(EXIT_LABEL);
     const int pair = g_exit_hovered ? PAIR_BUTTON_HOVER : PAIR_BUTTON;
@@ -525,16 +492,17 @@ static void draw_exit_button(WINDOW *win, int y, int x, int screen_top, int scre
         wattrset(win, A_NORMAL);
     }
 
-    g_exit_hit.col_min = screen_left + x + 1;
-    g_exit_hit.col_max = screen_left + x + width;
-    g_exit_hit.row_min = screen_top + y + 1;
-    g_exit_hit.row_max = screen_top + y + 1;
+    /* Полноэкранное окно в (0,0): локальные координаты = экранные. */
+    g_exit_hit.col_min = x + 1;
+    g_exit_hit.col_max = x + width;
+    g_exit_hit.row_min = y + 1;
+    g_exit_hit.row_max = y + 1;
     g_exit_hit_valid = 1;
 }
 
 static void commit_screen(void)
 {
-    update_panels();
+    wnoutrefresh(g_ui_win);
     doupdate();
     write_sequence(MOUSE_ENABLE, sizeof MOUSE_ENABLE - 1);
 }
@@ -569,7 +537,7 @@ ww_status_t ww_ui_init(void)
     g_bg_animate = g_bg_enabled;
     g_seq_pos = 0;
     g_shown_frame = -1;
-    g_full_bg = 1;
+    g_full_art = 1;
     mono_now(&g_frame_deadline);
     timespec_add_ms(&g_frame_deadline, WW_BG_FRAME_MS);
 
@@ -610,14 +578,14 @@ void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_re
     char finish_buf[WW_UI_FINISH_BUFSIZE];
     char title[64];
 
-    if (!g_ui_active || projected == NULL || g_bg_win == NULL || g_ui_win == NULL) {
+    if (!g_ui_active || projected == NULL || g_ui_win == NULL) {
         return;
     }
 
     {
         int by = 0;
         int bx = 0;
-        getmaxyx(g_bg_win, by, bx);
+        getmaxyx(g_ui_win, by, bx);
         if (by != LINES || bx != COLS) {
             if (!create_layers()) {
                 return;
@@ -625,11 +593,16 @@ void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_re
         }
     }
 
-    advance_background_if_due();
+    /* Анимация только в «Работе»; в «Доме» — статичный idle. */
+    g_bg_animate = g_bg_enabled && (active == WW_MODE_WORK);
+    if (!g_bg_animate) {
+        g_seq_pos = 0;
+    }
+    advance_art_if_due();
     {
         const int frame = current_frame_index();
-        if (g_full_bg || frame != g_shown_frame) {
-            draw_background(g_full_bg);
+        if (g_full_art || frame != g_shown_frame) {
+            draw_art(g_full_art);
         }
     }
 
@@ -645,54 +618,74 @@ void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_re
     const char *mode_label = (active == WW_MODE_HOME) ? LABEL_HOME : LABEL_WORK;
     snprintf(title, sizeof title, " %s - %s ", WW_APP_NAME, mode_label);
 
-    int screen_top = 0;
-    int screen_left = 0;
-    getbegyx(g_ui_win, screen_top, screen_left);
+    const int win_h = LINES;
+    const int win_w = COLS;
 
-    werase(g_ui_win);
-
-    if (LINES < WIN_H + 1 || COLS < WIN_W + 1) {
-        put_clipped(g_ui_win, 0, 0, COLS > 0 ? COLS : 0, PAIR_WINDOW, title);
-        if (LINES > 1) {
-            put_clipped(g_ui_win, 1, 0, COLS, PAIR_ACTIVE, work_buf);
+    if (win_h < 4 || win_w < 10) {
+        put_clipped(g_ui_win, 0, 0, win_w, PAIR_WINDOW, title);
+        if (win_h > 1) {
+            put_clipped(g_ui_win, 1, 0, win_w, PAIR_ACTIVE, work_buf);
         }
-        if (LINES > 2) {
-            put_clipped(g_ui_win, 2, 0, COLS, PAIR_WINDOW, finish_buf);
+        if (win_h > 2) {
+            put_clipped(g_ui_win, 2, 0, win_w, PAIR_WINDOW, finish_buf);
         }
-        if (LINES > 3 && COLS >= (int)utf8_cols(EXIT_LABEL)) {
-            draw_exit_button(g_ui_win, 3, 0, screen_top, screen_left);
+        if (win_h > 3 && win_w >= (int)utf8_cols(EXIT_LABEL)) {
+            draw_exit_button(g_ui_win, 3, 0);
         }
         commit_screen();
         return;
     }
 
-    fill_rect(g_ui_win, 1, WIN_W, WIN_H, 1, PAIR_SHADOW, ACS_CKBOARD);
-    fill_rect(g_ui_win, WIN_H, 1, 1, WIN_W, PAIR_SHADOW, ACS_CKBOARD);
+    /* Рамка и шапка/подвал. */
+    draw_box(g_ui_win, 0, 0, win_h, win_w, PAIR_WINDOW);
+    draw_title(g_ui_win, win_w, title);
+    draw_hline_tee(g_ui_win, 1, 0, win_w, PAIR_WINDOW);
 
-    fill_rect(g_ui_win, 0, 0, WIN_H, WIN_W, PAIR_WINDOW, ' ');
-    draw_box(g_ui_win, 0, 0, WIN_H, WIN_W, PAIR_WINDOW);
-    draw_title(g_ui_win, 0, 0, WIN_W, title);
-    draw_hline_tee(g_ui_win, 1, 0, WIN_W, PAIR_WINDOW);
-
+    /* Таймеры и время окончания — поверх арта, без заливки всей строки. */
     int cx = 2;
-    draw_mode_line(g_ui_win, 2, cx, LABEL_WORK, work_buf, active == WW_MODE_WORK);
-    draw_mode_line(g_ui_win, 3, cx, LABEL_HOME, home_buf, active == WW_MODE_HOME);
-    put_clipped(g_ui_win, 5, cx, WIN_W - 4, PAIR_WINDOW, finish_buf);
+    int info_w = win_w - 4;
+    if (info_w < 1) {
+        info_w = 1;
+    }
+    const int overlay_y0 = CHROME_TOP_ROWS;
+    if (win_h > overlay_y0 + CHROME_BOT_ROWS) {
+        draw_mode_line(g_ui_win, overlay_y0, cx, LABEL_WORK, work_buf, active == WW_MODE_WORK);
+        if (win_h > overlay_y0 + 1 + CHROME_BOT_ROWS) {
+            draw_mode_line(g_ui_win, overlay_y0 + 1, cx, LABEL_HOME, home_buf,
+                           active == WW_MODE_HOME);
+        }
+        if (win_h > overlay_y0 + 2 + CHROME_BOT_ROWS) {
+            /* Ширина по тексту (+запас под смену длинной/короткой фразы). */
+            int finish_cols = (int)utf8_cols(finish_buf);
+            if (finish_cols < 28) {
+                finish_cols = 28;
+            }
+            if (finish_cols > info_w) {
+                finish_cols = info_w;
+            }
+            put_clipped(g_ui_win, overlay_y0 + 2, cx, finish_cols, PAIR_WINDOW, finish_buf);
+        }
+    }
 
-    draw_hline_tee(g_ui_win, WIN_H - 2, 0, WIN_W, PAIR_WINDOW);
+    const int status_sep_y = win_h - 2;
+    const int status_y = win_h - 1;
+    draw_hline_tee(g_ui_win, status_sep_y, 0, win_w, PAIR_WINDOW);
 
-    const int status_y = WIN_H - 1;
     const int btn_w = (int)utf8_cols(EXIT_LABEL);
-    const int btn_x = WIN_W - 1 - btn_w;
+    const int btn_x = win_w - 1 - btn_w;
     const int hint_w = btn_x - 1 - 1;
     if (hint_w > 0) {
         put_clipped(g_ui_win, status_y, 1, hint_w, PAIR_STATUS, HINT_LINE);
+    } else {
+        put_clipped(g_ui_win, status_y, 1, win_w - 2, PAIR_STATUS, "");
     }
-    draw_exit_button(g_ui_win, status_y, btn_x, screen_top, screen_left);
+    if (btn_x > 0 && btn_x + btn_w < win_w) {
+        draw_exit_button(g_ui_win, status_y, btn_x);
+    }
 
     set_win_pair(g_ui_win, PAIR_WINDOW);
     mvwaddch(g_ui_win, status_y, 0, ACS_LLCORNER);
-    mvwaddch(g_ui_win, status_y, WIN_W - 1, ACS_LRCORNER);
+    mvwaddch(g_ui_win, status_y, win_w - 1, ACS_LRCORNER);
 
     commit_screen();
 }

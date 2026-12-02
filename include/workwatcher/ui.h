@@ -3,8 +3,9 @@
  * @brief Форматирование, DOS-окно на ncurses и опрос ввода.
  *
  * Функции форматирования чистые и покрыты юнит-тестами. Отрисовка — ncurses
- * (фоновая анимация + DOS-окно, raw). Ввод — select/read + ww_input_parse
- * (getch/mousemask после raw() на части платформ блокируют цикл перерисовки).
+ * (полноэкранное DOS-окно с анимацией внутри, raw). Ввод — select/read +
+ * ww_input_parse (getch/mousemask после raw() на части платформ блокируют
+ * цикл перерисовки).
  */
 
 #ifndef WORKWATCHER_UI_H
@@ -76,7 +77,7 @@ ww_status_t ww_ui_init(void);
 void ww_ui_shutdown(void);
 
 /**
- * @brief Отрисовывает фон (кадр анимации) и DOS-окно поверх.
+ * @brief Отрисовывает полноэкранное DOS-окно; анимация — во внутренней области.
  *
  * @param projected    Состояние с учётом незавершённой фазы,
  *                     см. ww_tracker_project().

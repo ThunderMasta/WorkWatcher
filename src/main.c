@@ -16,7 +16,7 @@
 
 static void print_usage(FILE *out)
 {
-    fputs("Использование: workwatcher [--help] [--version]\n"
+    fputs("Использование: workwatcher [--help] [--version] [--no-bg]\n"
           "\n"
           "Консольный учёт времени в режимах «Работа» и «Дом».\n"
           "\n"
@@ -26,7 +26,8 @@ static void print_usage(FILE *out)
           "\n"
           "Опции:\n"
           "  -h, --help     показать эту справку и выйти\n"
-          "  -V, --version  показать версию и выйти\n",
+          "  -V, --version  показать версию и выйти\n"
+          "      --no-bg    отключить анимацию фона\n",
           out);
 }
 
@@ -37,8 +38,9 @@ static void print_version(void)
 
 /* Возвращает код завершения, если аргументы требуют немедленного выхода,
    иначе -1. */
-static int handle_arguments(int argc, char **argv)
+static int handle_arguments(int argc, char **argv, int *bg_enabled)
 {
+    *bg_enabled = 1;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
@@ -49,6 +51,10 @@ static int handle_arguments(int argc, char **argv)
             print_version();
             return EXIT_SUCCESS;
         }
+        if (strcmp(arg, "--no-bg") == 0) {
+            *bg_enabled = 0;
+            continue;
+        }
         fprintf(stderr, "Неизвестный аргумент: %s\n\n", arg);
         print_usage(stderr);
         return EXIT_FAILURE;
@@ -58,12 +64,13 @@ static int handle_arguments(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    int early_exit = handle_arguments(argc, argv);
+    int bg_enabled = 1;
+    int early_exit = handle_arguments(argc, argv, &bg_enabled);
     if (early_exit >= 0) {
         return early_exit;
     }
 
-    /* До ncurses: иначе ширина кириллицы считается неверно. */
+    /* До ncurses: иначе ширина кириллицы/Брайля считается неверно. */
     setlocale(LC_ALL, "");
 
     ww_status_t status = ww_terminal_prepare();
@@ -74,6 +81,7 @@ int main(int argc, char **argv)
     atexit(ww_terminal_restore);
     ww_terminal_install_signal_handlers();
 
+    ww_ui_set_background_enabled(bg_enabled);
     status = ww_ui_init();
     if (status != WW_OK) {
         fprintf(stderr, "Не удалось инициализировать интерфейс: %s\n", ww_status_describe(status));

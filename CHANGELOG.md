@@ -5,6 +5,19 @@
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-02
+
+### Added
+- Фоновая анимация Брайля из `resources/frames.json` (кадры вшиваются в
+  `frames.h` скриптом `scripts/gen_frames_h.py`).
+- Флаг `--no-bg` — статичный кадр idle без смены кадров.
+
+### Changed
+- DOS-окно растянуто на весь терминал; арт рисуется во внутренней области,
+  таймеры и строка окончания рабочего дня — поверх арта.
+- Анимация воспроизводится только в режиме «Работа»; в «Дом» показывается
+  начальный кадр idle.
+
 ## [0.4.0] — 2026-11-26
 
 ### Changed
@@ -100,7 +113,8 @@
   часов.
 - Отрисовка без мерцания; восстановление терминала по сигналам.
 
-[Unreleased]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ThunderMasta/WorkWatcher/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.4.0...v1.0.0
 [0.4.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.1.0...v0.2.0

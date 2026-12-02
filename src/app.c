@@ -25,7 +25,7 @@ static ww_input_event_t run_phase(ww_app_t *app)
         double phase_elapsed = ww_clock_monotonic_seconds() - phase_start;
         ww_tracker_t projected = ww_tracker_project(&app->tracker, app->mode, phase_elapsed);
         ww_ui_render(&projected, app->mode, ww_stable_clock_now(&app->clock));
-        event = ww_ui_poll_input(WW_REFRESH_INTERVAL_US);
+        event = ww_ui_poll_input(ww_ui_next_wait_us());
     }
 
     ww_tracker_accumulate(&app->tracker, app->mode, ww_clock_monotonic_seconds() - phase_start);

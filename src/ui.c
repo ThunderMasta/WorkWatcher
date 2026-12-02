@@ -1,3 +1,5 @@
+#define _XOPEN_SOURCE_EXTENDED 1
+
 #include "workwatcher/ui.h"
 
 #include <locale.h>
@@ -12,14 +14,18 @@
 #if defined(__has_include)
 #if __has_include(<ncursesw/ncurses.h>)
 #include <ncursesw/ncurses.h>
+#include <ncursesw/panel.h>
 #else
 #include <ncurses.h>
+#include <panel.h>
 #endif
 #else
 #include <ncurses.h>
+#include <panel.h>
 #endif
 
 #include "workwatcher/config.h"
+#include "workwatcher/frames.h"
 #include "workwatcher/version.h"
 
 #define LABEL_WORK "Работа"
@@ -32,8 +38,10 @@
  * 0 заголовок, 1 разделитель, 2–5 контент, 6 разделитель, 7 статус. */
 #define WIN_W 52
 #define WIN_H 8
+#define UI_WIN_W (WIN_W + 1)
+#define UI_WIN_H (WIN_H + 1)
 
-#define PAIR_DESKTOP      1
+#define PAIR_BG           1
 #define PAIR_WINDOW       2
 #define PAIR_TITLE        3
 #define PAIR_ACTIVE       4
@@ -43,12 +51,9 @@
 #define PAIR_BUTTON       8
 #define PAIR_BUTTON_HOVER 9
 
-/* OSC 22: форма указателя мыши (CSS). Поддерживают kitty/WezTerm/foot и др.;
-   Terminal.app может игнорировать — тогда остаётся смена стиля кнопки. */
 #define OSC_POINTER_ARROW "\033]22;default\007"
 #define OSC_POINTER_HAND  "\033]22;pointer\007"
 
-/* Явно: 1000 press/release, 1003 любое движение (hover), 1006 SGR. */
 #define MOUSE_ENABLE  "\033[?1000h\033[?1003h\033[?1006h"
 #define MOUSE_DISABLE "\033[?1006l\033[?1003l\033[?1000l"
 
@@ -59,11 +64,23 @@ static int g_exit_hovered = 0;
 static int g_pointer_is_hand = 0;
 static ww_rect_t g_exit_hit;
 
-/* Накопитель ввода: motion CSI часто приходит кусками. */
+static int g_bg_enabled = 1;
+static int g_bg_animate = 1;
+static int g_seq_pos = 0;
+static int g_shown_frame = -1;
+static int g_full_bg = 1;
+static int g_off_y = 0;
+static int g_off_x = 0;
+static struct timespec g_frame_deadline;
+
+static WINDOW *g_bg_win = NULL;
+static WINDOW *g_ui_win = NULL;
+static PANEL *g_bg_panel = NULL;
+static PANEL *g_ui_panel = NULL;
+
 static unsigned char g_inbuf[WW_INPUT_BUFFER_SIZE * 2U];
 static size_t g_inlen = 0;
 
-/* Возвращает длину результата snprintf, ограниченную размером буфера. */
 static size_t clamp_length(int written, size_t size)
 {
     if (written < 0) {
@@ -102,7 +119,11 @@ size_t ww_ui_format_finish_line(double work_seconds, double now_realtime, char *
     return clamp_length(written, size);
 }
 
-/* Число экранных колонок UTF-8 строки в текущей локали. */
+void ww_ui_set_background_enabled(int enabled)
+{
+    g_bg_enabled = enabled ? 1 : 0;
+}
+
 static size_t utf8_cols(const char *s)
 {
     size_t cols = 0;
@@ -128,6 +149,27 @@ static size_t utf8_cols(const char *s)
     return cols;
 }
 
+static void mono_now(struct timespec *ts)
+{
+    clock_gettime(CLOCK_MONOTONIC, ts);
+}
+
+static long long timespec_diff_ms(const struct timespec *later, const struct timespec *earlier)
+{
+    return (later->tv_sec - earlier->tv_sec) * 1000LL +
+           (later->tv_nsec - earlier->tv_nsec) / 1000000LL;
+}
+
+static void timespec_add_ms(struct timespec *ts, long ms)
+{
+    ts->tv_sec += ms / 1000L;
+    ts->tv_nsec += (ms % 1000L) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 static void setup_colors(void)
 {
     g_colors = 0;
@@ -139,9 +181,13 @@ static void setup_colors(void)
     }
     g_colors = 1;
 
-    /* Классическая DOS/Turbo Vision палитра: синий рабочий стол, жёлтый
-       акцент активного режима, бирюзовая строка статуса. */
-    init_pair(PAIR_DESKTOP, COLOR_CYAN, COLOR_BLUE);
+    use_default_colors();
+
+    short bg_fg = (COLORS >= 256) ? (short)240 : (short)8;
+    if (init_pair(PAIR_BG, bg_fg, -1) == ERR) {
+        init_pair(PAIR_BG, COLOR_WHITE, -1);
+    }
+
     init_pair(PAIR_WINDOW, COLOR_WHITE, COLOR_BLUE);
     init_pair(PAIR_TITLE, COLOR_BLACK, COLOR_CYAN);
     init_pair(PAIR_ACTIVE, COLOR_YELLOW, COLOR_BLUE);
@@ -152,7 +198,6 @@ static void setup_colors(void)
     init_pair(PAIR_BUTTON_HOVER, COLOR_BLACK, COLOR_YELLOW);
 }
 
-/* Пишет CSI/OSC целиком; ошибки терминала игнорируем (как в terminal.c). */
 static void write_sequence(const char *seq, size_t len)
 {
     while (len > 0) {
@@ -175,7 +220,6 @@ static void apply_pointer_shape(int hand)
     write_sequence(seq, strlen(seq));
 }
 
-/* Принудительно (даже если уже «default») — после initscr курсор может быть любым. */
 static void force_pointer_shape(int hand)
 {
     g_pointer_is_hand = !hand;
@@ -201,113 +245,214 @@ static void update_exit_hover(int col, int row)
     apply_pointer_shape(hovered);
 }
 
-ww_status_t ww_ui_init(void)
+static void destroy_layers(void)
 {
-    if (g_ui_active) {
-        return WW_OK;
+    if (g_ui_panel != NULL) {
+        del_panel(g_ui_panel);
+        g_ui_panel = NULL;
     }
-
-    setlocale(LC_ALL, "");
-
-    if (initscr() == NULL) {
-        return WW_ERR_TERMINAL_IO;
+    if (g_bg_panel != NULL) {
+        del_panel(g_bg_panel);
+        g_bg_panel = NULL;
     }
-
-    /* raw: ISIG выкл. Ввод — select/read + ww_input_parse (не getch). */
-    raw();
-    noecho();
-    nonl();
-    curs_set(0);
-    keypad(stdscr, FALSE);
-    leaveok(stdscr, FALSE);
-    flushinp();
-
-    /* ncurses + явный CSI: mousemask один не всегда включает 1003. */
-    mousemask((mmask_t)(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION), NULL);
-    mouseinterval(0);
-    write_sequence(MOUSE_ENABLE, sizeof MOUSE_ENABLE - 1);
-
-    setup_colors();
-    force_pointer_shape(0);
-
-    g_exit_hit_valid = 0;
-    g_exit_hovered = 0;
-    g_inlen = 0;
-    g_ui_active = 1;
-    return WW_OK;
+    if (g_ui_win != NULL) {
+        delwin(g_ui_win);
+        g_ui_win = NULL;
+    }
+    if (g_bg_win != NULL) {
+        delwin(g_bg_win);
+        g_bg_win = NULL;
+    }
 }
 
-void ww_ui_shutdown(void)
+static void ui_geometry(int *top, int *left, int *h, int *w)
 {
-    if (!g_ui_active) {
+    if (LINES < WIN_H + 1 || COLS < WIN_W + 1) {
+        *top = 0;
+        *left = 0;
+        *h = LINES > 0 ? LINES : 1;
+        *w = COLS > 0 ? COLS : 1;
         return;
     }
-    force_pointer_shape(0);
-    write_sequence(MOUSE_DISABLE, sizeof MOUSE_DISABLE - 1);
-    mousemask((mmask_t)0, NULL);
-    endwin();
-    g_ui_active = 0;
-    g_colors = 0;
-    g_exit_hit_valid = 0;
-    g_exit_hovered = 0;
-    g_inlen = 0;
+    *top = (LINES - WIN_H) / 2;
+    *left = (COLS - WIN_W) / 2;
+    *h = UI_WIN_H;
+    *w = UI_WIN_W;
 }
 
-static void set_pair(int pair)
+static int create_layers(void)
+{
+    destroy_layers();
+
+    g_bg_win = newwin(LINES, COLS, 0, 0);
+    if (g_bg_win == NULL) {
+        return 0;
+    }
+    leaveok(g_bg_win, TRUE);
+
+    int top = 0;
+    int left = 0;
+    int h = 1;
+    int w = 1;
+    ui_geometry(&top, &left, &h, &w);
+    g_ui_win = newwin(h, w, top, left);
+    if (g_ui_win == NULL) {
+        destroy_layers();
+        return 0;
+    }
+    leaveok(g_ui_win, TRUE);
+
+    g_bg_panel = new_panel(g_bg_win);
+    g_ui_panel = new_panel(g_ui_win);
+    if (g_bg_panel == NULL || g_ui_panel == NULL) {
+        destroy_layers();
+        return 0;
+    }
+
+    bottom_panel(g_bg_panel);
+    top_panel(g_ui_panel);
+
+    g_off_y = (LINES - WW_BG_FRAME_HEIGHT) / 2;
+    g_off_x = (COLS - WW_BG_FRAME_WIDTH) / 2;
+    g_full_bg = 1;
+    g_shown_frame = -1;
+    return 1;
+}
+
+static void put_bg_cell(int y, int x, wchar_t ch)
+{
+    cchar_t cc;
+    wchar_t wbuf[2];
+
+    wbuf[0] = ch;
+    wbuf[1] = L'\0';
+    if (g_colors) {
+        setcchar(&cc, wbuf, (attr_t)A_DIM, PAIR_BG, NULL);
+    } else {
+        setcchar(&cc, wbuf, (attr_t)A_DIM, 0, NULL);
+    }
+    mvwadd_wch(g_bg_win, y, x, &cc);
+}
+
+static int current_frame_index(void)
+{
+    if (!g_bg_animate) {
+        return WW_BG_FRAME_IDLE;
+    }
+    return ww_bg_sequence[g_seq_pos];
+}
+
+static void draw_background(int full)
+{
+    const int frame = current_frame_index();
+    const int prev = g_shown_frame;
+
+    if (full) {
+        werase(g_bg_win);
+        if (g_colors) {
+            wbkgd(g_bg_win, (chtype)COLOR_PAIR(PAIR_BG) | (chtype)' ');
+        }
+    }
+
+    for (int row = 0; row < WW_BG_FRAME_HEIGHT; ++row) {
+        const int y = g_off_y + row;
+        if (y < 0 || y >= LINES) {
+            continue;
+        }
+        const wchar_t *cur = ww_bg_frames[frame][row];
+        const wchar_t *old = (prev >= 0) ? ww_bg_frames[prev][row] : NULL;
+
+        for (int col = 0; col < WW_BG_FRAME_WIDTH; ++col) {
+            const int x = g_off_x + col;
+            if (x < 0 || x >= COLS) {
+                continue;
+            }
+            if (!full && old != NULL && cur[col] == old[col]) {
+                continue;
+            }
+            put_bg_cell(y, x, cur[col]);
+        }
+    }
+
+    g_shown_frame = frame;
+    g_full_bg = 0;
+}
+
+static void advance_background_if_due(void)
+{
+    if (!g_bg_animate) {
+        return;
+    }
+
+    struct timespec now;
+    mono_now(&now);
+    if (timespec_diff_ms(&now, &g_frame_deadline) < 0) {
+        return;
+    }
+
+    g_seq_pos = (g_seq_pos + 1) % WW_BG_SEQUENCE_LEN;
+    do {
+        timespec_add_ms(&g_frame_deadline, WW_BG_FRAME_MS);
+    } while (timespec_diff_ms(&now, &g_frame_deadline) >= 0);
+}
+
+static void set_win_pair(WINDOW *win, int pair)
 {
     if (g_colors) {
-        attrset((int)COLOR_PAIR(pair));
+        wattrset(win, (int)COLOR_PAIR(pair));
+    } else {
+        wattrset(win, A_NORMAL);
     }
 }
 
-static void fill_rect(int y, int x, int h, int w, int pair, chtype ch)
+static void fill_rect(WINDOW *win, int y, int x, int h, int w, int pair, chtype ch)
 {
-    set_pair(pair);
+    set_win_pair(win, pair);
     for (int row = 0; row < h; ++row) {
         for (int col = 0; col < w; ++col) {
-            mvaddch(y + row, x + col, ch);
+            mvwaddch(win, y + row, x + col, ch);
         }
     }
 }
 
-static void draw_box(int top, int left, int h, int w, int pair)
+static void draw_box(WINDOW *win, int top, int left, int h, int w, int pair)
 {
-    set_pair(pair);
+    set_win_pair(win, pair);
 
-    mvaddch(top, left, ACS_ULCORNER);
-    mvaddch(top, left + w - 1, ACS_URCORNER);
-    mvaddch(top + h - 1, left, ACS_LLCORNER);
-    mvaddch(top + h - 1, left + w - 1, ACS_LRCORNER);
+    mvwaddch(win, top, left, ACS_ULCORNER);
+    mvwaddch(win, top, left + w - 1, ACS_URCORNER);
+    mvwaddch(win, top + h - 1, left, ACS_LLCORNER);
+    mvwaddch(win, top + h - 1, left + w - 1, ACS_LRCORNER);
 
     for (int col = 1; col < w - 1; ++col) {
-        mvaddch(top, left + col, ACS_HLINE);
-        mvaddch(top + h - 1, left + col, ACS_HLINE);
+        mvwaddch(win, top, left + col, ACS_HLINE);
+        mvwaddch(win, top + h - 1, left + col, ACS_HLINE);
     }
     for (int row = 1; row < h - 1; ++row) {
-        mvaddch(top + row, left, ACS_VLINE);
-        mvaddch(top + row, left + w - 1, ACS_VLINE);
+        mvwaddch(win, top + row, left, ACS_VLINE);
+        mvwaddch(win, top + row, left + w - 1, ACS_VLINE);
     }
 }
 
-static void draw_hline_tee(int y, int left, int w, int pair)
+static void draw_hline_tee(WINDOW *win, int y, int left, int w, int pair)
 {
-    set_pair(pair);
-    mvaddch(y, left, ACS_LTEE);
-    mvaddch(y, left + w - 1, ACS_RTEE);
+    set_win_pair(win, pair);
+    mvwaddch(win, y, left, ACS_LTEE);
+    mvwaddch(win, y, left + w - 1, ACS_RTEE);
     for (int col = 1; col < w - 1; ++col) {
-        mvaddch(y, left + col, ACS_HLINE);
+        mvwaddch(win, y, left + col, ACS_HLINE);
     }
 }
 
-static void put_clipped(int y, int x, int width, int pair, const char *text)
+static void put_clipped(WINDOW *win, int y, int x, int width, int pair, const char *text)
 {
-    set_pair(pair);
-    move(y, x);
+    set_win_pair(win, pair);
+    wmove(win, y, x);
     for (int i = 0; i < width; ++i) {
-        addch(' ');
+        waddch(win, ' ');
     }
 
-    move(y, x);
+    wmove(win, y, x);
     size_t cols = 0;
     mbstate_t st;
     memset(&st, 0, sizeof st);
@@ -326,13 +471,13 @@ static void put_clipped(int y, int x, int width, int pair, const char *text)
         if (cols + (size_t)w > (size_t)width) {
             break;
         }
-        addnstr(s, (int)n);
+        waddnstr(win, s, (int)n);
         cols += (size_t)w;
         s += n;
     }
 }
 
-static void draw_title(int top, int left, int w, const char *title)
+static void draw_title(WINDOW *win, int top, int left, int w, const char *title)
 {
     int inner = w - 2;
     size_t title_cols = utf8_cols(title);
@@ -341,27 +486,27 @@ static void draw_title(int top, int left, int w, const char *title)
     }
     int pad = (inner - (int)title_cols) / 2;
 
-    set_pair(PAIR_TITLE);
-    move(top, left + 1);
+    set_win_pair(win, PAIR_TITLE);
+    wmove(win, top, left + 1);
     for (int i = 0; i < inner; ++i) {
-        addch(' ');
+        waddch(win, ' ');
     }
-    put_clipped(top, left + 1 + pad, inner - pad, PAIR_TITLE, title);
+    put_clipped(win, top, left + 1 + pad, inner - pad, PAIR_TITLE, title);
 }
 
-static void draw_mode_line(int y, int x, const char *label, const char *value, int active)
+static void draw_mode_line(WINDOW *win, int y, int x, const char *label, const char *value,
+                           int active)
 {
     int pair = active ? PAIR_ACTIVE : PAIR_IDLE;
     const char *mark = active ? ">" : " ";
 
-    set_pair(pair);
-    mvaddstr(y, x, mark);
-    mvaddstr(y, x + 2, label);
-    mvaddstr(y, x + 10, value);
+    set_win_pair(win, pair);
+    mvwaddstr(win, y, x, mark);
+    mvwaddstr(win, y, x + 2, label);
+    mvwaddstr(win, y, x + 10, value);
 }
 
-/* Рисует кнопку «Выход» и запоминает hit-box в 1-based координатах мыши. */
-static void draw_exit_button(int y, int x)
+static void draw_exit_button(WINDOW *win, int y, int x, int screen_top, int screen_left)
 {
     const int width = (int)utf8_cols(EXIT_LABEL);
     const int pair = g_exit_hovered ? PAIR_BUTTON_HOVER : PAIR_BUTTON;
@@ -371,21 +516,91 @@ static void draw_exit_button(int y, int x)
         if (g_exit_hovered) {
             attrs |= (attr_t)A_BOLD;
         }
-        wattrset(stdscr, (int)attrs);
+        wattrset(win, (int)attrs);
     } else if (g_exit_hovered) {
-        attrset(A_REVERSE | A_BOLD);
+        wattrset(win, A_REVERSE | A_BOLD);
     }
-    mvaddstr(y, x, EXIT_LABEL);
+    mvwaddstr(win, y, x, EXIT_LABEL);
     if (!g_colors && g_exit_hovered) {
-        attrset(A_NORMAL);
+        wattrset(win, A_NORMAL);
     }
 
-    /* SGR/X10: колонки и строки с 1. ncurses — с 0. */
-    g_exit_hit.col_min = x + 1;
-    g_exit_hit.col_max = x + width;
-    g_exit_hit.row_min = y + 1;
-    g_exit_hit.row_max = y + 1;
+    g_exit_hit.col_min = screen_left + x + 1;
+    g_exit_hit.col_max = screen_left + x + width;
+    g_exit_hit.row_min = screen_top + y + 1;
+    g_exit_hit.row_max = screen_top + y + 1;
     g_exit_hit_valid = 1;
+}
+
+static void commit_screen(void)
+{
+    update_panels();
+    doupdate();
+    write_sequence(MOUSE_ENABLE, sizeof MOUSE_ENABLE - 1);
+}
+
+ww_status_t ww_ui_init(void)
+{
+    if (g_ui_active) {
+        return WW_OK;
+    }
+
+    setlocale(LC_ALL, "");
+
+    if (initscr() == NULL) {
+        return WW_ERR_TERMINAL_IO;
+    }
+
+    raw();
+    noecho();
+    nonl();
+    curs_set(0);
+    keypad(stdscr, FALSE);
+    leaveok(stdscr, TRUE);
+    flushinp();
+
+    mousemask((mmask_t)(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION), NULL);
+    mouseinterval(0);
+    write_sequence(MOUSE_ENABLE, sizeof MOUSE_ENABLE - 1);
+
+    setup_colors();
+    force_pointer_shape(0);
+
+    g_bg_animate = g_bg_enabled;
+    g_seq_pos = 0;
+    g_shown_frame = -1;
+    g_full_bg = 1;
+    mono_now(&g_frame_deadline);
+    timespec_add_ms(&g_frame_deadline, WW_BG_FRAME_MS);
+
+    if (!create_layers()) {
+        endwin();
+        return WW_ERR_TERMINAL_IO;
+    }
+
+    g_exit_hit_valid = 0;
+    g_exit_hovered = 0;
+    g_inlen = 0;
+    g_ui_active = 1;
+    return WW_OK;
+}
+
+void ww_ui_shutdown(void)
+{
+    if (!g_ui_active) {
+        return;
+    }
+    force_pointer_shape(0);
+    write_sequence(MOUSE_DISABLE, sizeof MOUSE_DISABLE - 1);
+    mousemask((mmask_t)0, NULL);
+    destroy_layers();
+    endwin();
+    g_ui_active = 0;
+    g_colors = 0;
+    g_exit_hit_valid = 0;
+    g_exit_hovered = 0;
+    g_inlen = 0;
+    g_shown_frame = -1;
 }
 
 void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_realtime)
@@ -395,8 +610,27 @@ void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_re
     char finish_buf[WW_UI_FINISH_BUFSIZE];
     char title[64];
 
-    if (!g_ui_active || projected == NULL) {
+    if (!g_ui_active || projected == NULL || g_bg_win == NULL || g_ui_win == NULL) {
         return;
+    }
+
+    {
+        int by = 0;
+        int bx = 0;
+        getmaxyx(g_bg_win, by, bx);
+        if (by != LINES || bx != COLS) {
+            if (!create_layers()) {
+                return;
+            }
+        }
+    }
+
+    advance_background_if_due();
+    {
+        const int frame = current_frame_index();
+        if (g_full_bg || frame != g_shown_frame) {
+            draw_background(g_full_bg);
+        }
     }
 
     g_exit_hit_valid = 0;
@@ -411,72 +645,74 @@ void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_re
     const char *mode_label = (active == WW_MODE_HOME) ? LABEL_HOME : LABEL_WORK;
     snprintf(title, sizeof title, " %s - %s ", WW_APP_NAME, mode_label);
 
-    int max_y = 0;
-    int max_x = 0;
-    getmaxyx(stdscr, max_y, max_x);
+    int screen_top = 0;
+    int screen_left = 0;
+    getbegyx(g_ui_win, screen_top, screen_left);
 
-    erase();
+    werase(g_ui_win);
 
-    if (g_colors) {
-        bkgdset(COLOR_PAIR(PAIR_DESKTOP) | (chtype)' ');
-        bkgd(COLOR_PAIR(PAIR_DESKTOP) | (chtype)' ');
-    }
-
-    if (max_y < WIN_H + 1 || max_x < WIN_W + 1) {
-        put_clipped(0, 0, max_x > 0 ? max_x : 0, PAIR_WINDOW, title);
-        if (max_y > 1) {
-            put_clipped(1, 0, max_x, PAIR_ACTIVE, work_buf);
+    if (LINES < WIN_H + 1 || COLS < WIN_W + 1) {
+        put_clipped(g_ui_win, 0, 0, COLS > 0 ? COLS : 0, PAIR_WINDOW, title);
+        if (LINES > 1) {
+            put_clipped(g_ui_win, 1, 0, COLS, PAIR_ACTIVE, work_buf);
         }
-        if (max_y > 2) {
-            put_clipped(2, 0, max_x, PAIR_WINDOW, finish_buf);
+        if (LINES > 2) {
+            put_clipped(g_ui_win, 2, 0, COLS, PAIR_WINDOW, finish_buf);
         }
-        if (max_y > 3 && max_x >= (int)utf8_cols(EXIT_LABEL)) {
-            draw_exit_button(3, 0);
+        if (LINES > 3 && COLS >= (int)utf8_cols(EXIT_LABEL)) {
+            draw_exit_button(g_ui_win, 3, 0, screen_top, screen_left);
         }
-        clearok(stdscr, TRUE);
-        refresh();
+        commit_screen();
         return;
     }
 
-    int top = (max_y - WIN_H) / 2;
-    int left = (max_x - WIN_W) / 2;
+    fill_rect(g_ui_win, 1, WIN_W, WIN_H, 1, PAIR_SHADOW, ACS_CKBOARD);
+    fill_rect(g_ui_win, WIN_H, 1, 1, WIN_W, PAIR_SHADOW, ACS_CKBOARD);
 
-    if (top + WIN_H < max_y && left + WIN_W < max_x) {
-        fill_rect(top + 1, left + WIN_W, WIN_H, 1, PAIR_SHADOW, ACS_CKBOARD);
-        fill_rect(top + WIN_H, left + 1, 1, WIN_W, PAIR_SHADOW, ACS_CKBOARD);
-    }
+    fill_rect(g_ui_win, 0, 0, WIN_H, WIN_W, PAIR_WINDOW, ' ');
+    draw_box(g_ui_win, 0, 0, WIN_H, WIN_W, PAIR_WINDOW);
+    draw_title(g_ui_win, 0, 0, WIN_W, title);
+    draw_hline_tee(g_ui_win, 1, 0, WIN_W, PAIR_WINDOW);
 
-    fill_rect(top, left, WIN_H, WIN_W, PAIR_WINDOW, ' ');
-    draw_box(top, left, WIN_H, WIN_W, PAIR_WINDOW);
-    draw_title(top, left, WIN_W, title);
-    draw_hline_tee(top + 1, left, WIN_W, PAIR_WINDOW);
+    int cx = 2;
+    draw_mode_line(g_ui_win, 2, cx, LABEL_WORK, work_buf, active == WW_MODE_WORK);
+    draw_mode_line(g_ui_win, 3, cx, LABEL_HOME, home_buf, active == WW_MODE_HOME);
+    put_clipped(g_ui_win, 5, cx, WIN_W - 4, PAIR_WINDOW, finish_buf);
 
-    int cx = left + 2;
-    draw_mode_line(top + 2, cx, LABEL_WORK, work_buf, active == WW_MODE_WORK);
-    draw_mode_line(top + 3, cx, LABEL_HOME, home_buf, active == WW_MODE_HOME);
-    put_clipped(top + 5, cx, WIN_W - 4, PAIR_WINDOW, finish_buf);
+    draw_hline_tee(g_ui_win, WIN_H - 2, 0, WIN_W, PAIR_WINDOW);
 
-    draw_hline_tee(top + WIN_H - 2, left, WIN_W, PAIR_WINDOW);
-
-    const int status_y = top + WIN_H - 1;
+    const int status_y = WIN_H - 1;
     const int btn_w = (int)utf8_cols(EXIT_LABEL);
-    const int btn_x = left + WIN_W - 1 - btn_w;
-    const int hint_w = btn_x - (left + 1) - 1;
+    const int btn_x = WIN_W - 1 - btn_w;
+    const int hint_w = btn_x - 1 - 1;
     if (hint_w > 0) {
-        put_clipped(status_y, left + 1, hint_w, PAIR_STATUS, HINT_LINE);
+        put_clipped(g_ui_win, status_y, 1, hint_w, PAIR_STATUS, HINT_LINE);
     }
-    draw_exit_button(status_y, btn_x);
+    draw_exit_button(g_ui_win, status_y, btn_x, screen_top, screen_left);
 
-    set_pair(PAIR_WINDOW);
-    mvaddch(status_y, left, ACS_LLCORNER);
-    mvaddch(status_y, left + WIN_W - 1, ACS_LRCORNER);
+    set_win_pair(g_ui_win, PAIR_WINDOW);
+    mvwaddch(g_ui_win, status_y, 0, ACS_LLCORNER);
+    mvwaddch(g_ui_win, status_y, WIN_W - 1, ACS_LRCORNER);
 
-    /* Каждый кадр — полная отрисовка: иначе после первого refresh ncurses
-       может не вытолкнуть смену цифр таймера в физический терминал. */
-    clearok(stdscr, TRUE);
-    refresh();
-    /* refresh/endwin могут сбить DECSET мыши — включаем снова для hover. */
-    write_sequence(MOUSE_ENABLE, sizeof MOUSE_ENABLE - 1);
+    commit_screen();
+}
+
+long ww_ui_next_wait_us(void)
+{
+    if (!g_ui_active || !g_bg_animate) {
+        return WW_REFRESH_INTERVAL_US;
+    }
+
+    struct timespec now;
+    mono_now(&now);
+    long long remain_ms = -timespec_diff_ms(&now, &g_frame_deadline);
+    if (remain_ms < 0) {
+        remain_ms = 0;
+    }
+    if (remain_ms > (WW_REFRESH_INTERVAL_US / 1000L)) {
+        remain_ms = WW_REFRESH_INTERVAL_US / 1000L;
+    }
+    return (long)remain_ms * 1000L;
 }
 
 static int wait_stdin(long timeout_us)
@@ -500,7 +736,6 @@ ww_input_event_t ww_ui_poll_input(long timeout_us)
         return WW_INPUT_NONE;
     }
 
-    /* Неполный CSI в буфере — короткое ожидание хвоста; иначе полный кадр. */
     long wait_us = (g_inlen > 0) ? WW_KEY_TAIL_US : timeout_us;
     if (wait_stdin(wait_us) > 0) {
         do {
@@ -530,7 +765,6 @@ ww_input_event_t ww_ui_poll_input(long timeout_us)
         memmove(g_inbuf, g_inbuf + consumed, g_inlen - consumed);
         g_inlen -= consumed;
     }
-    /* consumed == 0: весь буфер — неполный CSI, ждём догрузки. */
 
     return event;
 }

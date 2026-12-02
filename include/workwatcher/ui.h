@@ -3,8 +3,8 @@
  * @brief Форматирование, DOS-окно на ncurses и опрос ввода.
  *
  * Функции форматирования чистые и покрыты юнит-тестами. Отрисовка — ncurses
- * (WINDOW, raw). Ввод — select/read + ww_input_parse (getch/mousemask после
- * raw() на части платформ блокируют цикл перерисовки).
+ * (фоновая анимация + DOS-окно, raw). Ввод — select/read + ww_input_parse
+ * (getch/mousemask после raw() на части платформ блокируют цикл перерисовки).
  */
 
 #ifndef WORKWATCHER_UI_H
@@ -53,6 +53,13 @@ size_t ww_ui_format_duration(double seconds, char *buf, size_t size);
 size_t ww_ui_format_finish_line(double work_seconds, double now_realtime, char *buf, size_t size);
 
 /**
+ * @brief Включает/выключает анимацию фона. Вызывать до ww_ui_init().
+ *
+ * При выключении показывается статичный кадр idle.
+ */
+void ww_ui_set_background_enabled(int enabled);
+
+/**
  * @brief Инициализирует ncurses: raw-режим, мышь, цвета, окна.
  *
  * Вызывать после ww_terminal_prepare(). Идемпотентна.
@@ -69,7 +76,7 @@ ww_status_t ww_ui_init(void);
 void ww_ui_shutdown(void);
 
 /**
- * @brief Отрисовывает DOS-окно на stdscr.
+ * @brief Отрисовывает фон (кадр анимации) и DOS-окно поверх.
  *
  * @param projected    Состояние с учётом незавершённой фазы,
  *                     см. ww_tracker_project().
@@ -77,6 +84,11 @@ void ww_ui_shutdown(void);
  * @param now_realtime Текущие настенные часы, UNIX-секунды с долями.
  */
 void ww_ui_render(const ww_tracker_t *projected, ww_mode_t active, double now_realtime);
+
+/**
+ * @brief Микросекунды до следующего кадра фона (или обычного тика UI).
+ */
+long ww_ui_next_wait_us(void);
 
 /**
  * @brief Ждёт ввод не дольше @p timeout_us и возвращает событие.

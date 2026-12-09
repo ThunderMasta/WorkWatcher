@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-09
+
+### Changed
+- Обновлены кадры фоновой анимации Брайля.
+
 ## [1.0.0] — 2026-12-02
 
 ### Added
@@ -113,7 +118,8 @@
   часов.
 - Отрисовка без мерцания; восстановление терминала по сигналам.
 
-[Unreleased]: https://github.com/ThunderMasta/WorkWatcher/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/ThunderMasta/WorkWatcher/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/ThunderMasta/WorkWatcher/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.4.0...v1.0.0
 [0.4.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ThunderMasta/WorkWatcher/compare/v0.2.0...v0.3.0
